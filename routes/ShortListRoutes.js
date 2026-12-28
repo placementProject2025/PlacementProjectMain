@@ -11,10 +11,16 @@ const {
   addShortlist,
   deleteShortlistStudent,
   getFinalSelectedCompaniesForStudentByYear,
-  getPlacedStudentsReport
+  getPlacedStudentsReport,
+  previewShortlistImport,
+  previewRoundResultImport,
+  bulkUpdateRoundResults,
 } = require("../controllers/shortListController");
 
 router.post("/addshortlist", requireAdmin, addShortlist);
+router.post("/import-preview", requireAdmin, previewShortlistImport);
+router.post("/import-results-preview", requireAdmin, previewRoundResultImport);
+router.put("/bulk-round-update", requireAdmin, bulkUpdateRoundResults);
 router.put("/update-rounds", requireAdmin, updateRounds);
 router.get("/getshortlist/:year/:companyId", getShortlisted);
 router.get("/:id/companies", getSelectedCompanyIdsForStudent);

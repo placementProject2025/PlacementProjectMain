@@ -4,6 +4,10 @@ const shortListModel = require("../models/ShortList.js");
 const studentModel = require("../models/Student.js");
 const companyModel = require("../models/Company.js");
 const finalSelectedModel = require("../models/FinalSelected.js");
+const {
+  buildShortlistPreview,
+  buildRoundResultPreview,
+} = require("../utils/excelMatching");
 const { Types } = require("mongoose");
 
 const makeOfferKey = (companyId, roleId) => `${companyId || ""}::${roleId || "legacy"}`;
@@ -691,6 +695,163 @@ const getPlacedStudentsReport = async (req, res) => {
   }
 };
 
+const previewShortlistImport = async (req, res) => {
+  try {
+    const year = req.body?.year || req.query.year || req.app?.locals?.dbYear || req.headers["x-db-year"];
+    const { companyId, registerNumbers } = req.body || {};
+
+    if (!year) return res.status(400).json({ error: "Year is required" });
+    if (!Array.isArray(registerNumbers)) {
+      return res.status(400).json({ error: "registerNumbers array is required" });
+    }
+
+    const conn = await mongodbConnection(year);
+    const Student = studentModel(conn);
+    const students = await Student.find({})
+      .select("studentRegisterNumber studentName")
+      .lean();
+
+    let existingShortlistStudentIds = [];
+    if (companyId) {
+      if (!Types.ObjectId.isValid(companyId)) {
+        return res.status(400).json({ error: "Invalid companyId" });
+      }
+      const ShortList = conn.models.shortList || conn.model("shortList", shortListModel.schema);
+      const existing = await ShortList.find({ companyId: new Types.ObjectId(companyId) })
+        .select("studentId")
+        .lean();
+      existingShortlistStudentIds = existing.map((e) => e.studentId);
+    }
+
+    const preview = buildShortlistPreview({
+      rawRegisterNumbers: registerNumbers,
+      students,
+      existingShortlistStudentIds,
+    });
+
+    return res.status(200).json(preview);
+  } catch (err) {
+    console.error("Error in previewShortlistImport:", err);
+    return res.status(500).json({ error: "Failed to preview shortlist import" });
+  }
+};
+
+const previewRoundResultImport = async (req, res) => {
+  try {
+    const year = req.body?.year || req.query.year || req.app?.locals?.dbYear || req.headers["x-db-year"];
+    const { companyId, roundKey, method, rows } = req.body || {};
+
+    if (!year) return res.status(400).json({ error: "Year is required" });
+    if (!companyId || !Types.ObjectId.isValid(companyId)) {
+      return res.status(400).json({ error: "Valid companyId is required" });
+    }
+    if (!roundKey || !/^round\d+$/.test(String(roundKey))) {
+      return res.status(400).json({ error: "Valid roundKey (e.g. round1) is required" });
+    }
+    if (!Array.isArray(rows)) {
+      return res.status(400).json({ error: "rows array is required" });
+    }
+    const importMethod = method === "selected_only" ? "selected_only" : "explicit";
+
+    const conn = await mongodbConnection(year);
+    const Company = conn.models.Company || conn.model("Company", companyModel.schema);
+    const company = await Company.findById(companyId).lean();
+    if (!company) return res.status(404).json({ error: "Company not found" });
+
+    const roundNum = Number(String(roundKey).replace("round", ""));
+    if (roundNum < 1 || roundNum > (company.rounds || 0)) {
+      return res.status(400).json({ error: `Round ${roundNum} does not exist for this company (max ${company.rounds})` });
+    }
+
+    const Student = studentModel(conn);
+    const ShortList = conn.models.shortList || conn.model("shortList", shortListModel.schema);
+
+    const [students, shortlists] = await Promise.all([
+      Student.find({}).select("studentRegisterNumber studentName").lean(),
+      ShortList.find({ companyId: new Types.ObjectId(companyId) }).lean(),
+    ]);
+
+    const preview = buildRoundResultPreview({
+      rows,
+      method: importMethod,
+      roundKey: String(roundKey),
+      students,
+      shortlists,
+    });
+
+    return res.status(200).json(preview);
+  } catch (err) {
+    console.error("Error in previewRoundResultImport:", err);
+    return res.status(500).json({ error: "Failed to preview round result import" });
+  }
+};
+
+const bulkUpdateRoundResults = async (req, res) => {
+  try {
+    const year = req.body?.year || req.query.year || req.app?.locals?.dbYear || req.headers["x-db-year"];
+    const { companyId, roundKey, studentIds, result, updates } = req.body || {};
+
+    if (!year) return res.status(400).json({ error: "Year is required" });
+    if (!companyId || !Types.ObjectId.isValid(companyId)) {
+      return res.status(400).json({ error: "Valid companyId is required" });
+    }
+    if (!roundKey || !/^round\d+$/.test(String(roundKey))) {
+      return res.status(400).json({ error: "Valid roundKey (e.g. round1) is required" });
+    }
+
+    const conn = await mongodbConnection(year);
+    const Company = conn.models.Company || conn.model("Company", companyModel.schema);
+    const company = await Company.findById(companyId).lean();
+    if (!company) return res.status(404).json({ error: "Company not found" });
+
+    const roundNum = Number(String(roundKey).replace("round", ""));
+    if (roundNum < 1 || roundNum > (company.rounds || 0)) {
+      return res.status(400).json({ error: `Round ${roundNum} does not exist for this company (max ${company.rounds})` });
+    }
+
+    const normalizedUpdates = Array.isArray(updates)
+      ? updates
+          .filter((u) => u && Types.ObjectId.isValid(u.studentId) && typeof u.result === "boolean")
+          .map((u) => ({ studentId: new Types.ObjectId(u.studentId), result: u.result }))
+      : Array.isArray(studentIds) && typeof result === "boolean"
+      ? studentIds
+          .filter((id) => Types.ObjectId.isValid(id))
+          .map((id) => ({ studentId: new Types.ObjectId(id), result }))
+      : [];
+
+    if (normalizedUpdates.length === 0) {
+      return res.status(400).json({ error: "No valid student updates provided" });
+    }
+
+    const ShortList = conn.models.shortList || conn.model("shortList", shortListModel.schema);
+    const bulkOps = normalizedUpdates.map(({ studentId, result: roundBool }) => ({
+      updateMany: {
+        filter: {
+          companyId: new Types.ObjectId(companyId),
+          studentId,
+        },
+        update: {
+          $set: { [`rounds.${roundKey}`]: roundBool },
+        },
+      },
+    }));
+
+    const writeResult = await ShortList.bulkWrite(bulkOps, { ordered: false });
+
+    return res.status(200).json({
+      message: "Bulk round update applied successfully",
+      companyId: String(companyId),
+      roundKey: String(roundKey),
+      requestedCount: normalizedUpdates.length,
+      matchedCount: writeResult.matchedCount || 0,
+      modifiedCount: writeResult.modifiedCount || 0,
+    });
+  } catch (err) {
+    console.error("Error in bulkUpdateRoundResults:", err);
+    return res.status(500).json({ error: "Failed to apply bulk round updates" });
+  }
+};
+
 module.exports = {
   updateRounds,
   getShortlisted,
@@ -701,6 +862,9 @@ module.exports = {
   getStudentPlacementHistory,
   getFinalSelectedCompaniesForStudentByYear,
   getPlacedStudentsReport,
+  previewShortlistImport,
+  previewRoundResultImport,
+  bulkUpdateRoundResults,
   isEligibleOffer,
   makeOfferKey,
   deriveOffersFromShortlists,
