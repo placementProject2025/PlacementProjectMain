@@ -112,10 +112,10 @@ const addShortlist = async (req, res) => {
   try {
     const year =
       req.body.year ||
-      req.app.locals.dbYear ||
       req.params.year ||
       req.query.year ||
-      req.headers["x-db-year"];
+      req.headers["x-db-year"] ||
+      req.app.locals.dbYear;
 
     const { companyId, studentIds, roleId, roleTitle, ctc } = req.body;
 
@@ -188,10 +188,11 @@ const addShortlist = async (req, res) => {
 const updateRounds = async (req, res) => {
   try {
     const year =
-      req.app.locals.dbYear ||
-      req.body.year ||
+      req.body?.year ||
+      req.params.year ||
       req.query.year ||
-      req.headers["x-db-year"];
+      req.headers["x-db-year"] ||
+      req.app.locals.dbYear;
 
     if (!year) {
       return res.status(400).json({ error: "Year is required" });
@@ -287,10 +288,10 @@ const updateRounds = async (req, res) => {
 const getShortlisted = async (req, res) => {
   try {
     const year =
-      req.app.locals.dbYear ||
       req.params.year ||
       req.query.year ||
-      req.headers["x-db-year"];
+      req.headers["x-db-year"] ||
+      req.app.locals.dbYear;
 
     const { companyId } = req.params;
     const { roleId } = req.query;
@@ -342,9 +343,10 @@ const getShortlisted = async (req, res) => {
 const getSelectedCompanyIdsForStudent = async (req, res) => {
   try {
     const year =
-      req.app.locals.dbYear ||
       req.query.year ||
-      req.headers["x-db-year"];
+      req.params.year ||
+      req.headers["x-db-year"] ||
+      req.app.locals.dbYear;
 
     const studentId = req.params.id;
 
@@ -372,10 +374,10 @@ const getSelectedCompanyIdsForStudent = async (req, res) => {
 const deleteShortlistStudent = async (req, res) => {
   try {
     const year =
-      req.app.locals.dbYear ||
       req.params.year ||
       req.query.year ||
-      req.headers["x-db-year"];
+      req.headers["x-db-year"] ||
+      req.app.locals.dbYear;
 
     const companyId = req.params.companyId;
 
@@ -483,9 +485,9 @@ const getStudentPlacementHistory = async (req, res) => {
   try {
     const year =
       req.query.year ||
-      req.app.locals.dbYear ||
       req.params.year ||
-      req.headers["x-db-year"];
+      req.headers["x-db-year"] ||
+      req.app.locals.dbYear;
     const { studentId } = req.params;
 
     if (!year) return res.status(400).json({ error: "Year is required" });
@@ -629,7 +631,7 @@ const getFinalSelectedCompaniesForStudentByYear = async (req, res) => {
 
 const getPlacedStudentsReport = async (req, res) => {
   try {
-    const year = req.app.locals.dbYear || req.query.year || req.headers["x-db-year"];
+    const year = req.query.year || req.params.year || req.headers["x-db-year"] || req.app.locals.dbYear;
     if (!year) return res.status(400).json({ error: "Year is required" });
 
     const conn = await mongodbConnection(year);
@@ -887,6 +889,156 @@ const getAnalyticsSummary = async (req, res) => {
   }
 };
 
+const { getCachedAnalyticsSnapshot } = require("../utils/technicalProfiles");
+
+const getBatchExportData = async (req, res) => {
+  try {
+    const year = req.query.year || req.app?.locals?.dbYear || req.headers["x-db-year"];
+    if (!year) return res.status(400).json({ error: "Year is required" });
+
+    const conn = await mongodbConnection(year);
+    const Student = studentModel(conn);
+    const Company = conn.models.Company || conn.model("Company", companyModel.schema);
+    const ShortList = conn.models.shortList || conn.model("shortList", shortListModel.schema);
+    const FinalSelected = conn.models.FinalSelected || conn.model("FinalSelected", finalSelectedModel.schema);
+
+    const [students, companies, shortlists, finalSelections] = await Promise.all([
+      Student.find({}).select("-__v").lean(),
+      Company.find({}).select("name position rounds ctc jobLocation recruitmentType interviewDate").lean(),
+      ShortList.find({}).select("studentId companyId roleId studentRole rounds finalResult").lean(),
+      FinalSelected.find({}).select("studentId companyId studentRole").lean(),
+    ]);
+
+    const companyMap = new Map();
+    companies.forEach((c) => companyMap.set(String(c._id), c));
+
+    const finalMap = new Map();
+    finalSelections.forEach((fs) => {
+      if (fs.studentId && fs.companyId) {
+        const comp = companyMap.get(String(fs.companyId));
+        finalMap.set(String(fs.studentId), {
+          companyId: String(fs.companyId),
+          companyName: comp?.name || "",
+          position: comp?.position || "",
+          ctc: comp?.ctc || "",
+          jobLocation: comp?.jobLocation || "",
+          recruitmentType: comp?.recruitmentType || "On Campus",
+          studentRole: fs.studentRole || "",
+        });
+      }
+    });
+
+    const shortlistByStudent = new Map();
+    shortlists.forEach((sl) => {
+      if (!sl.studentId || !sl.companyId) return;
+      const sId = String(sl.studentId);
+      if (!shortlistByStudent.has(sId)) shortlistByStudent.set(sId, []);
+      shortlistByStudent.get(sId).push(sl);
+    });
+
+    const records = students.map((student) => {
+      const sId = String(student._id);
+      const entries = shortlistByStudent.get(sId) || [];
+      const finalSel = finalMap.get(sId) || null;
+      const companySummaries = {};
+      const offerKeys = new Set();
+
+      entries.forEach((entry) => {
+        const cId = String(entry.companyId);
+        let roundsObj = {};
+        if (entry.rounds instanceof Map) {
+          roundsObj = Object.fromEntries(entry.rounds);
+        } else if (entry.rounds && typeof entry.rounds === "object") {
+          roundsObj = entry.rounds;
+        }
+        const roundsCleared = Object.values(roundsObj).filter(
+          (v) => v === true || v === "selected" || v === "Accepted" || v === "accepted"
+        ).length;
+        companySummaries[cId] = {
+          rounds: roundsObj,
+          roundsCleared,
+          finalResult: entry.finalResult === true,
+          studentRole: entry.studentRole || "",
+        };
+        if (entry.finalResult === true) {
+          offerKeys.add(makeOfferKey(cId, entry.roleId ? String(entry.roleId) : null));
+        }
+      });
+
+      const isPlaced = offerKeys.size > 0 || Boolean(finalSel);
+      const isInterested =
+        String(student.studentPlacementInterest || "").trim().toLowerCase() === "yes";
+
+      return {
+        _id: sId,
+        studentRegisterNumber: student.studentRegisterNumber,
+        studentName: student.studentName,
+        studentDegree: student.studentDegree || "",
+        studentBranch: student.studentBranch || "",
+        studentGender: student.studentGender || "",
+        studentTenthPercentage: student.studentTenthPercentage ?? "",
+        studentTwelthPercentage: student.studentTwelthPercentage ?? "",
+        studentDiploma: student.studentDiploma ?? "",
+        studentUGCGPA: student.studentUGCGPA ?? "",
+        studentCurrentArrears: student.studentCurrentArrears ?? 0,
+        studentHistoryOfArrears: student.studentHistoryOfArrears ?? 0,
+        studentMobileNumber: student.studentMobileNumber ?? "",
+        studentEmailID: student.studentEmailID || "",
+        studentPlacementInterest: student.studentPlacementInterest || "",
+        placementStatus: !isInterested ? "Not Interested" : isPlaced ? "Placed" : "Unplaced",
+        offersCount: offerKeys.size,
+        selectedCompany: finalSel?.companyName || "",
+        selectedCompanyId: finalSel?.companyId || "",
+        selectedPosition: finalSel?.position || "",
+        selectedRole: finalSel?.studentRole || "",
+        selectedCtc: finalSel?.ctc || "",
+        selectedJobLocation: finalSel?.jobLocation || "",
+        selectedRecruitmentType: finalSel?.recruitmentType || "",
+        technicalProfiles: {
+          leetcode: student.technicalProfiles?.leetcode || "",
+          github: student.technicalProfiles?.github || "",
+        },
+        technicalStats: {
+          leetcode: student.technicalProfiles?.leetcode
+            ? getCachedAnalyticsSnapshot({
+                platform: "leetcode",
+                profileUrl: student.technicalProfiles.leetcode,
+                registerNumber: student.studentRegisterNumber,
+                year: student.studentGraduationYear || Number(year),
+              })
+            : null,
+          github: student.technicalProfiles?.github
+            ? getCachedAnalyticsSnapshot({
+                platform: "github",
+                profileUrl: student.technicalProfiles.github,
+                year: student.studentGraduationYear || Number(year),
+              })
+            : null,
+        },
+        companySummaries,
+      };
+    });
+
+    return res.status(200).json({
+      year: String(year),
+      companies: companies.map((c) => ({
+        _id: String(c._id),
+        name: c.name,
+        position: c.position || "",
+        rounds: c.rounds || 0,
+        ctc: c.ctc || "",
+        jobLocation: c.jobLocation || "",
+        recruitmentType: c.recruitmentType || "On Campus",
+        interviewDate: c.interviewDate || "",
+      })),
+      students: records,
+    });
+  } catch (err) {
+    console.error("Error in getBatchExportData:", err);
+    return res.status(500).json({ error: "Failed to retrieve batch export data" });
+  }
+};
+
 module.exports = {
   updateRounds,
   getShortlisted,
@@ -901,6 +1053,7 @@ module.exports = {
   previewRoundResultImport,
   bulkUpdateRoundResults,
   getAnalyticsSummary,
+  getBatchExportData,
   isEligibleOffer,
   makeOfferKey,
   deriveOffersFromShortlists,

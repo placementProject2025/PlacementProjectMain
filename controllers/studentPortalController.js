@@ -5,6 +5,12 @@ const shortListModel = require("../models/ShortList");
 const companyModel = require("../models/Company");
 const finalSelectedModel = require("../models/FinalSelected");
 const { deriveOffersFromShortlists, makeOfferKey } = require("./shortListController");
+const {
+    ALLOWED_PLATFORMS,
+    validateTechnicalProfilesPayload,
+    fetchLeetCodeAnalytics,
+    fetchGitHubAnalytics,
+} = require("../utils/technicalProfiles");
 
 // GET /api/student-portal/profile
 exports.getProfile = async (req, res) => {
@@ -115,17 +121,22 @@ exports.getProgress = async (req, res) => {
                     roleId: rId,
                     roleTitle: entry.roleTitle || matchedRole?.title || entry.companyId.position || null,
                     ctc: entry.ctc || matchedRole?.ctc || entry.companyId.ctc || null,
+                    jobLocation: entry.companyId.jobLocation || null,
+                    recruitmentType: entry.companyId.recruitmentType || "On Campus",
                     interviewDate: entry.companyId.interviewDate,
                     totalRounds: matchedRole?.rounds ?? entry.companyId.rounds,
                     rounds,
                     finalResult: entry.finalResult,
                     role: entry.studentRole,
+                    isOfferReceived: Boolean(matchedOffer),
                     isFinalSelected: !!isFinalSelected,
                     finalStatus: isFinalSelected
-                        ? "Selected"
+                        ? "Selected Offer"
                         : entry.finalResult
-                            ? "Cleared All Rounds"
-                            : "In Progress",
+                            ? "Offer Received"
+                            : Object.values(rounds).some((v) => v === false)
+                                ? "Rejected"
+                                : "In Progress",
                     offer: matchedOffer,
                     updatedAt: entry.updatedAt || null,
                 };
@@ -139,8 +150,12 @@ exports.getProgress = async (req, res) => {
 
         const finalSelectedCompany = finalSelection && finalSelection.companyId
             ? {
+                companyId: String(finalSelection.companyId._id),
                 companyName: finalSelection.companyId.name,
                 position: finalSelection.companyId.position,
+                ctc: finalSelection.companyId.ctc || null,
+                jobLocation: finalSelection.companyId.jobLocation || null,
+                recruitmentType: finalSelection.companyId.recruitmentType || "On Campus",
                 role: finalSelection.studentRole || "Selected",
             }
             : null;
@@ -200,6 +215,9 @@ exports.getAllCompaniesWithPlacements = async (req, res) => {
                     _id: company._id,
                     name: company.name,
                     position: company.position,
+                    ctc: company.ctc || null,
+                    jobLocation: company.jobLocation || null,
+                    recruitmentType: company.recruitmentType || "On Campus",
                     interviewDate: company.interviewDate,
                     description: company.description,
                     placedCount: placedStudents.length,
@@ -211,6 +229,106 @@ exports.getAllCompaniesWithPlacements = async (req, res) => {
         res.status(200).json(result);
     } catch (err) {
         console.error("All Companies Error:", err);
+        res.status(500).json({ message: "Server error" });
+    }
+};
+
+// GET /api/student-portal/technical-profiles
+exports.getTechnicalProfiles = async (req, res) => {
+    try {
+        const { studentId, year } = req;
+        const conn = await mongodbConnection(year);
+        const Student = getStudentModel(conn);
+
+        const student = await Student.findById(studentId).select("technicalProfiles").lean();
+        if (!student) return res.status(404).json({ message: "Student not found" });
+
+        res.status(200).json({
+            leetcode: student.technicalProfiles?.leetcode || "",
+            github: student.technicalProfiles?.github || "",
+        });
+    } catch (err) {
+        console.error("Get Technical Profiles Error:", err);
+        res.status(500).json({ message: "Server error" });
+    }
+};
+
+// PUT /api/student-portal/technical-profiles
+exports.updateTechnicalProfiles = async (req, res) => {
+    try {
+        const { studentId, year } = req;
+        const validation = validateTechnicalProfilesPayload(req.body || {});
+        if (!validation.valid) {
+            return res.status(400).json({
+                message: "Invalid technical profile link(s)",
+                errors: validation.errors,
+            });
+        }
+
+        const setObj = {};
+        for (const [k, v] of Object.entries(validation.updates)) {
+            setObj[`technicalProfiles.${k}`] = v;
+        }
+
+        const conn = await mongodbConnection(year);
+        const Student = getStudentModel(conn);
+        const updated = await Student.findByIdAndUpdate(
+            studentId,
+            { $set: setObj },
+            { new: true, runValidators: true }
+        ).select("technicalProfiles");
+
+        if (!updated) return res.status(404).json({ message: "Student not found" });
+
+        res.status(200).json({
+            message: "Technical profiles saved successfully",
+            technicalProfiles: {
+                leetcode: updated.technicalProfiles?.leetcode || "",
+                github: updated.technicalProfiles?.github || "",
+            },
+        });
+    } catch (err) {
+        console.error("Update Technical Profiles Error:", err);
+        res.status(500).json({ message: "Server error" });
+    }
+};
+
+// GET /api/student-portal/technical-profiles/:platform
+exports.getTechnicalProfileAnalytics = async (req, res) => {
+    try {
+        const { studentId, year } = req;
+        const { platform } = req.params;
+        const refresh = req.query.refresh === "true";
+
+        if (!ALLOWED_PLATFORMS.includes(platform)) {
+            return res.status(400).json({ message: "Unsupported platform. Only LeetCode and GitHub are supported." });
+        }
+
+        const conn = await mongodbConnection(year);
+        const Student = getStudentModel(conn);
+        const student = await Student.findById(studentId)
+            .select("studentRegisterNumber studentGraduationYear technicalProfiles")
+            .lean();
+        if (!student) return res.status(404).json({ message: "Student not found" });
+
+        const profileUrl = student.technicalProfiles?.[platform] || "";
+        const result =
+            platform === "leetcode"
+                ? await fetchLeetCodeAnalytics({
+                      profileUrl,
+                      registerNumber: student.studentRegisterNumber,
+                      graduationYear: student.studentGraduationYear || Number(year),
+                      refresh,
+                  })
+                : await fetchGitHubAnalytics({
+                      profileUrl,
+                      year: student.studentGraduationYear || Number(year),
+                      refresh,
+                  });
+
+        res.status(200).json(result);
+    } catch (err) {
+        console.error("Get Technical Profile Analytics Error:", err);
         res.status(500).json({ message: "Server error" });
     }
 };

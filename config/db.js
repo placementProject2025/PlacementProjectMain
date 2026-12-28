@@ -30,4 +30,19 @@ const mongodbConnection = async (year) => {
   });
 };
 
+const closeBatchConnection = async (year) => {
+  const key = String(year);
+  const conn = connections[key];
+  if (conn) {
+    try {
+      await conn.close();
+    } catch {
+      // Ignore close error during teardown
+    }
+    delete connections[key];
+  }
+};
+
+mongodbConnection.closeBatchConnection = closeBatchConnection;
+
 module.exports = mongodbConnection;

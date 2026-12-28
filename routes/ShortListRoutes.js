@@ -16,6 +16,7 @@ const {
   previewRoundResultImport,
   bulkUpdateRoundResults,
   getAnalyticsSummary,
+  getBatchExportData,
 } = require("../controllers/shortListController");
 
 router.post("/addshortlist", requireAdmin, addShortlist);
@@ -31,5 +32,6 @@ router.delete("/deleteshortlist/:year/:companyId", requireAdmin, deleteShortlist
 router.get("/final-selected-students/:year", getFinalSelectedCompaniesForStudentByYear);
 router.get("/placed-students", getPlacedStudentsReport);
 router.get("/analytics-summary", requireAdmin, getAnalyticsSummary);
+router.get("/batch-export-data", requireAdmin, getBatchExportData);
 
 module.exports = router;

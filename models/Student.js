@@ -18,6 +18,11 @@ const studentSchema = new mongoose.Schema({
   studentCurrentArrears:{type:Number , required : true , default : 0},
   studentHistoryOfArrears:{ type: Number, required: true, min: 0 },
   studentPlacementInterest:{ type: String, required: true },
+  technicalProfiles: {
+    leetcode: { type: String, default: "" },
+    github: { type: String, default: "" },
+    hackerrank: { type: String, default: "" },
+  },
 }, { timestamps: true }); 
 
 
