@@ -307,7 +307,7 @@ exports.getTechnicalProfileAnalytics = async (req, res) => {
         const conn = await mongodbConnection(year);
         const Student = getStudentModel(conn);
         const student = await Student.findById(studentId)
-            .select("studentRegisterNumber studentGraduationYear technicalProfiles")
+            .select("studentRegisterNumber studentGraduationYear technicalProfiles githubAnalyticsCache")
             .lean();
         if (!student) return res.status(404).json({ message: "Student not found" });
 
@@ -324,6 +324,12 @@ exports.getTechnicalProfileAnalytics = async (req, res) => {
                       profileUrl,
                       year: student.studentGraduationYear || Number(year),
                       refresh,
+                      persistentCache: student.githubAnalyticsCache || null,
+                      onCacheSave: async (snapshot) => {
+                          await Student.findByIdAndUpdate(studentId, {
+                              $set: { githubAnalyticsCache: snapshot },
+                          });
+                      },
                   });
 
         res.status(200).json(result);

@@ -1008,7 +1008,8 @@ const getBatchExportData = async (req, res) => {
               })
             : null,
           github: student.technicalProfiles?.github
-            ? getCachedAnalyticsSnapshot({
+            ? student.githubAnalyticsCache?.data ||
+              getCachedAnalyticsSnapshot({
                 platform: "github",
                 profileUrl: student.technicalProfiles.github,
                 year: student.studentGraduationYear || Number(year),

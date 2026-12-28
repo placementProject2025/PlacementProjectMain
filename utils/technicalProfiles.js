@@ -8,10 +8,36 @@
  */
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
-const REFRESH_COOLDOWN_MS = 60 * 1000; // 1 minute manual refresh cooldown
+const REFRESH_COOLDOWN_MS = 60 * 1000; // 1 minute manual refresh cooldown (LeetCode)
+const GITHUB_REFRESH_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes manual refresh cooldown (GitHub)
 const FETCH_TIMEOUT_MS = 8000;
 const analyticsCache = new Map();
 const inFlightRequests = new Map();
+let githubRateLimitUntil = 0; // Global circuit breaker from GitHub Retry-After / x-ratelimit-reset
+
+function resetGitHubRateLimit() {
+  githubRateLimitUntil = 0;
+}
+
+function updateGitHubRateLimit(headers) {
+  if (!headers || typeof headers.get !== "function") return;
+  const retryAfter = headers.get("retry-after");
+  if (retryAfter) {
+    const secs = Number(retryAfter);
+    if (Number.isFinite(secs) && secs > 0) {
+      githubRateLimitUntil = Math.max(githubRateLimitUntil, Date.now() + secs * 1000);
+      return;
+    }
+  }
+  const remaining = headers.get("x-ratelimit-remaining");
+  const reset = headers.get("x-ratelimit-reset");
+  if (remaining === "0" && reset) {
+    const resetMs = Number(reset) * 1000;
+    if (Number.isFinite(resetMs) && resetMs > Date.now()) {
+      githubRateLimitUntil = Math.max(githubRateLimitUntil, resetMs);
+    }
+  }
+}
 
 const ALLOWED_PLATFORMS = ["leetcode", "github"];
 
@@ -631,10 +657,20 @@ async function fetchLeetCodeAnalytics({
 }
 
 /**
- * Fetches GitHub public profile, repos, attributable public events, and (when GITHUB_TOKEN
- * is set on the server) the official GraphQL contribution calendar.
+ * Fetches GitHub analytics using:
+ * - Persistent cache (MongoDB on Student doc) + 6-hour TTL + 30-minute manual refresh cooldown
+ * - Single consolidated GraphQL query when GITHUB_TOKEN is configured (profile + 100 repos + contributions)
+ * - In-flight request deduplication
+ * - Global rate-limit circuit breaker honoring Retry-After and x-ratelimit-reset headers
  */
-async function fetchGitHubAnalytics({ profileUrl, year, refresh = false, fetchImpl = fetch } = {}) {
+async function fetchGitHubAnalytics({
+  profileUrl,
+  year,
+  refresh = false,
+  fetchImpl = fetch,
+  persistentCache = null,
+  onCacheSave = null,
+} = {}) {
   const parsed = validateTechnicalProfileLink("github", profileUrl);
   if (!parsed.valid || !parsed.username) {
     return {
@@ -647,15 +683,78 @@ async function fetchGitHubAnalytics({ profileUrl, year, refresh = false, fetchIm
     };
   }
 
-  const cacheKey = `github:${year || ""}:${parsed.username.toLowerCase()}`;
+  const userLower = parsed.username.toLowerCase();
+  const cacheKey = `github:${year || ""}:${userLower}`;
   const token = (process.env.GITHUB_TOKEN || "").trim();
-  const cachedEntry = getCachedEntry(cacheKey);
+
+  // Resolve freshest available cache entry (in-memory OR persistent MongoDB snapshot)
+  let cachedEntry = getCachedEntry(cacheKey);
+  if (
+    persistentCache?.data &&
+    persistentCache.fetchedAt &&
+    String(persistentCache.username || "").toLowerCase() === userLower
+  ) {
+    const pTs = new Date(persistentCache.fetchedAt).getTime();
+    if (!Number.isNaN(pTs) && (!cachedEntry || pTs > cachedEntry.timestamp)) {
+      cachedEntry = {
+        timestamp: pTs,
+        data: persistentCache.data,
+        expired: Date.now() - pTs > CACHE_TTL_MS,
+      };
+      // Warm in-memory cache from persistent DB cache after Render restart
+      analyticsCache.set(cacheKey, { timestamp: pTs, data: persistentCache.data });
+    }
+  }
+
+  const withRefreshMeta = (payload, tsMs) => {
+    const nextMs = tsMs + GITHUB_REFRESH_COOLDOWN_MS;
+    const nextIso = new Date(nextMs).toISOString();
+    return {
+      ...payload,
+      nextRefreshAt: nextIso,
+      nextRefreshIST: formatIST(nextIso),
+    };
+  };
+
   if (cachedEntry) {
-    const withinCooldown = Date.now() - cachedEntry.timestamp < REFRESH_COOLDOWN_MS;
+    const withinCooldown = Date.now() - cachedEntry.timestamp < GITHUB_REFRESH_COOLDOWN_MS;
     const missingContribWhileTokenNowSet = Boolean(token) && !cachedEntry.data?.contributions?.available;
     if (!missingContribWhileTokenNowSet && !cachedEntry.expired && (!refresh || withinCooldown)) {
-      return { ...cachedEntry.data, cached: true, cooldownActive: refresh && withinCooldown };
+      return withRefreshMeta(
+        { ...cachedEntry.data, cached: true, cooldownActive: refresh && withinCooldown },
+        cachedEntry.timestamp
+      );
     }
+  }
+
+  // Respect global GitHub rate-limit circuit breaker without hitting GitHub again
+  if (Date.now() < githubRateLimitUntil) {
+    const retryIso = new Date(githubRateLimitUntil).toISOString();
+    if (cachedEntry?.data) {
+      return withRefreshMeta(
+        {
+          ...cachedEntry.data,
+          cached: true,
+          stale: true,
+          rateLimited: true,
+          retryAfterIST: formatIST(retryIso),
+          message: "GitHub API rate limit active; showing last cached data.",
+        },
+        cachedEntry.timestamp
+      );
+    }
+    return {
+      platform: "github",
+      profileUrl: parsed.url,
+      username: parsed.username,
+      configured: true,
+      liveAnalyticsAvailable: false,
+      rateLimited: true,
+      retryAfterIST: formatIST(retryIso),
+      message: "GitHub API rate limit reached. Please try again later.",
+      lastFetchedAt: new Date().toISOString(),
+      lastFetchedIST: formatIST(new Date()),
+    };
   }
 
   if (inFlightRequests.has(cacheKey)) {
@@ -671,7 +770,228 @@ async function fetchGitHubAnalytics({ profileUrl, year, refresh = false, fetchIm
       headers.Authorization = `Bearer ${token}`;
     }
 
+    const persistResult = async (result) => {
+      const ts = Date.now();
+      const enriched = withRefreshMeta(result, ts);
+      setCached(cacheKey, enriched);
+      if (typeof onCacheSave === "function") {
+        try {
+          await onCacheSave({ username: userLower, fetchedAt: new Date(ts), data: enriched });
+        } catch (err) {
+          console.warn("Failed to persist GitHub cache:", err?.message || "db error");
+        }
+      }
+      return enriched;
+    };
+
     try {
+      // PATH A: Authenticated single consolidated GraphQL query (1 request instead of 4!)
+      if (token) {
+        const consolidatedQuery = `
+          query ($login: String!) {
+            user(login: $login) {
+              login
+              name
+              avatarUrl
+              bio
+              url
+              followers { totalCount }
+              following { totalCount }
+              repositories(first: 100, privacy: PUBLIC, ownerAffiliations: OWNER, orderBy: { field: UPDATED_AT, direction: DESC }) {
+                totalCount
+                nodes {
+                  name
+                  url
+                  description
+                  stargazerCount
+                  forkCount
+                  updatedAt
+                  primaryLanguage { name }
+                }
+              }
+              contributionsCollection {
+                totalCommitContributions
+                totalIssueContributions
+                totalPullRequestContributions
+                totalPullRequestReviewContributions
+                totalRepositoriesWithContributedCommits
+                contributionCalendar {
+                  totalContributions
+                  weeks {
+                    contributionDays {
+                      date
+                      contributionCount
+                    }
+                  }
+                }
+              }
+            }
+          }
+        `;
+
+        const gqlRes = await fetchWithTimeout(
+          "https://api.github.com/graphql",
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+              "User-Agent": "VCET-Placement-Portal",
+            },
+            body: JSON.stringify({ query: consolidatedQuery, variables: { login: parsed.username } }),
+          },
+          FETCH_TIMEOUT_MS,
+          fetchImpl
+        );
+        updateGitHubRateLimit(gqlRes.headers);
+
+        if (gqlRes.status === 403 || gqlRes.status === 429) {
+          if (cachedEntry?.data) {
+            return withRefreshMeta(
+              { ...cachedEntry.data, stale: true, rateLimited: true, message: "GitHub rate limit reached; showing cached data." },
+              cachedEntry.timestamp
+            );
+          }
+          return {
+            platform: "github",
+            profileUrl: parsed.url,
+            username: parsed.username,
+            configured: true,
+            liveAnalyticsAvailable: false,
+            rateLimited: true,
+            message: "GitHub API rate limit reached. Please try again later.",
+            lastFetchedAt: new Date().toISOString(),
+            lastFetchedIST: formatIST(new Date()),
+          };
+        }
+
+        if (gqlRes.ok) {
+          const json = await gqlRes.json();
+          if (Array.isArray(json?.errors) && json.errors.length > 0) {
+            console.warn("GitHub GraphQL returned errors:", json.errors[0]?.message || "unknown error");
+          }
+          const gUser = json?.data?.user;
+          if (!gUser) {
+            return {
+              platform: "github",
+              profileUrl: parsed.url,
+              username: parsed.username,
+              configured: true,
+              liveAnalyticsAvailable: false,
+              message: "GitHub profile not found.",
+              lastFetchedAt: new Date().toISOString(),
+              lastFetchedIST: formatIST(new Date()),
+            };
+          }
+
+          const repoNodes = Array.isArray(gUser.repositories?.nodes) ? gUser.repositories.nodes : [];
+          let totalStars = 0;
+          const langCounts = {};
+          repoNodes.forEach((r) => {
+            totalStars += Number(r.stargazerCount || 0);
+            const lang = r.primaryLanguage?.name;
+            if (lang) langCounts[lang] = (langCounts[lang] || 0) + 1;
+          });
+
+          const topLanguages = Object.entries(langCounts)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 8)
+            .map(([name, count]) => ({ name, count }));
+
+          const recentRepos = repoNodes.slice(0, 8).map((r) => ({
+            name: r.name,
+            url: r.url,
+            description: r.description || "",
+            language: r.primaryLanguage?.name || null,
+            stars: r.stargazerCount || 0,
+            forks: r.forkCount || 0,
+            updatedAt: r.updatedAt || null,
+            updatedAtIST: r.updatedAt ? formatIST(r.updatedAt) : null,
+          }));
+
+          const cc = gUser.contributionsCollection;
+          let contributions = { available: false, message: "Contribution activity is currently unavailable." };
+          if (cc?.contributionCalendar) {
+            const days = [];
+            (cc.contributionCalendar.weeks || []).forEach((w) => {
+              (w.contributionDays || []).forEach((d) => {
+                days.push({ date: d.date, count: d.contributionCount });
+              });
+            });
+            const consistency = computeStreakStats(days);
+            contributions = {
+              available: true,
+              totalContributions: cc.contributionCalendar.totalContributions ?? consistency.totalCount,
+              commitContributions: cc.totalCommitContributions ?? null,
+              issueContributions: cc.totalIssueContributions ?? null,
+              pullRequestContributions: cc.totalPullRequestContributions ?? null,
+              pullRequestReviewContributions: cc.totalPullRequestReviewContributions ?? null,
+              repositoriesContributedTo: cc.totalRepositoriesWithContributedCommits ?? null,
+              dailyActivity: days,
+              consistency,
+            };
+          }
+
+          // Optional 1 lightweight call for attributable PushEvent / recent public events
+          let recentEvents = [];
+          let lastPushEvent = null;
+          if (Date.now() >= githubRateLimitUntil) {
+            try {
+              const evRes = await fetchWithTimeout(
+                `https://api.github.com/users/${encodeURIComponent(gUser.login || parsed.username)}/events/public?per_page=10`,
+                { headers },
+                FETCH_TIMEOUT_MS,
+                fetchImpl
+              );
+              updateGitHubRateLimit(evRes.headers);
+              if (evRes.ok) {
+                const evs = await evRes.json();
+                if (Array.isArray(evs)) {
+                  recentEvents = evs.slice(0, 8).map((ev) => ({
+                    id: ev.id,
+                    type: ev.type,
+                    repo: ev.repo?.name || "",
+                    repoUrl: ev.repo?.name ? `https://github.com/${ev.repo.name}` : null,
+                    createdAt: ev.created_at || null,
+                    createdAtIST: ev.created_at ? formatIST(ev.created_at) : null,
+                  }));
+                  lastPushEvent = recentEvents.find((ev) => ev.type === "PushEvent") || null;
+                }
+              }
+            } catch {
+              // Events feed optional; ignore
+            }
+          }
+
+          const nowIso = new Date().toISOString();
+          return persistResult({
+            platform: "github",
+            profileUrl: gUser.url || parsed.url,
+            username: gUser.login || parsed.username,
+            displayName: gUser.name || "",
+            configured: true,
+            liveAnalyticsAvailable: true,
+            avatarUrl: gUser.avatarUrl || null,
+            bio: gUser.bio || "",
+            publicRepos: gUser.repositories?.totalCount ?? repoNodes.length,
+            followers: gUser.followers?.totalCount ?? 0,
+            following: gUser.following?.totalCount ?? 0,
+            starsFetchedRepos: totalStars,
+            reposSampledCount: repoNodes.length,
+            topLanguages,
+            recentRepos,
+            recentEvents,
+            lastPublicPushAt: lastPushEvent?.createdAt || null,
+            lastPublicPushIST: lastPushEvent?.createdAtIST || null,
+            contributions,
+            note: "Stars and language distribution cover up to 100 recently updated public repositories.",
+            lastFetchedAt: nowIso,
+            lastFetchedIST: formatIST(nowIso),
+          });
+        }
+      }
+
+      // PATH B: Unauthenticated REST fallback (no GITHUB_TOKEN set)
       const encodedUser = encodeURIComponent(parsed.username);
       const [userRes, reposRes, eventsRes] = await Promise.all([
         fetchWithTimeout(`https://api.github.com/users/${encodedUser}`, { headers }, FETCH_TIMEOUT_MS, fetchImpl),
@@ -682,12 +1002,15 @@ async function fetchGitHubAnalytics({ profileUrl, year, refresh = false, fetchIm
           fetchImpl
         ),
         fetchWithTimeout(
-          `https://api.github.com/users/${encodedUser}/events/public?per_page=30`,
+          `https://api.github.com/users/${encodedUser}/events/public?per_page=15`,
           { headers },
           FETCH_TIMEOUT_MS,
           fetchImpl
         ),
       ]);
+      updateGitHubRateLimit(userRes.headers);
+      updateGitHubRateLimit(reposRes.headers);
+      updateGitHubRateLimit(eventsRes.headers);
 
       if (userRes.status === 404) {
         return {
@@ -704,7 +1027,10 @@ async function fetchGitHubAnalytics({ profileUrl, year, refresh = false, fetchIm
 
       if (userRes.status === 403 || userRes.status === 429) {
         if (cachedEntry?.data) {
-          return { ...cachedEntry.data, stale: true, rateLimited: true, message: "GitHub rate limit reached; showing cached data." };
+          return withRefreshMeta(
+            { ...cachedEntry.data, stale: true, rateLimited: true, message: "GitHub rate limit reached; showing cached data." },
+            cachedEntry.timestamp
+          );
         }
         return {
           platform: "github",
@@ -721,7 +1047,10 @@ async function fetchGitHubAnalytics({ profileUrl, year, refresh = false, fetchIm
 
       if (!userRes.ok) {
         if (cachedEntry?.data) {
-          return { ...cachedEntry.data, stale: true, message: "GitHub unavailable; showing cached data." };
+          return withRefreshMeta(
+            { ...cachedEntry.data, stale: true, message: "GitHub unavailable; showing cached data." },
+            cachedEntry.timestamp
+          );
         }
         return {
           platform: "github",
@@ -745,9 +1074,7 @@ async function fetchGitHubAnalytics({ profileUrl, year, refresh = false, fetchIm
       const langCounts = {};
       repoList.forEach((r) => {
         totalStars += Number(r.stargazers_count || 0);
-        if (r.language) {
-          langCounts[r.language] = (langCounts[r.language] || 0) + 1;
-        }
+        if (r.language) langCounts[r.language] = (langCounts[r.language] || 0) + 1;
       });
 
       const topLanguages = Object.entries(langCounts)
@@ -766,8 +1093,7 @@ async function fetchGitHubAnalytics({ profileUrl, year, refresh = false, fetchIm
         updatedAtIST: r.updated_at ? formatIST(r.updated_at) : null,
       }));
 
-      // Attributable public events (proves student's own public push, not just repo updated_at)
-      const recentEvents = eventList.slice(0, 12).map((ev) => ({
+      const recentEvents = eventList.slice(0, 8).map((ev) => ({
         id: ev.id,
         type: ev.type,
         repo: ev.repo?.name || "",
@@ -777,82 +1103,8 @@ async function fetchGitHubAnalytics({ profileUrl, year, refresh = false, fetchIm
       }));
       const lastPushEvent = recentEvents.find((ev) => ev.type === "PushEvent") || null;
 
-      // Optional official GraphQL contribution calendar (requires server-side GITHUB_TOKEN)
-      let contributions = null;
-      if (token) {
-        try {
-          const gqlQuery = `
-            query ($login: String!) {
-              user(login: $login) {
-                contributionsCollection {
-                  totalCommitContributions
-                  totalIssueContributions
-                  totalPullRequestContributions
-                  totalPullRequestReviewContributions
-                  totalRepositoriesWithContributedCommits
-                  contributionCalendar {
-                    totalContributions
-                    weeks {
-                      contributionDays {
-                        date
-                        contributionCount
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          `;
-          const gqlRes = await fetchWithTimeout(
-            "https://api.github.com/graphql",
-            {
-              method: "POST",
-              headers: {
-                Authorization: `Bearer ${token}`,
-                "Content-Type": "application/json",
-                "User-Agent": "VCET-Placement-Portal",
-              },
-              body: JSON.stringify({ query: gqlQuery, variables: { login: user.login || parsed.username } }),
-            },
-            FETCH_TIMEOUT_MS,
-            fetchImpl
-          );
-          if (gqlRes.ok) {
-            const json = await gqlRes.json();
-            if (Array.isArray(json?.errors) && json.errors.length > 0) {
-              console.warn("GitHub GraphQL contribution query returned errors:", json.errors[0]?.message || "unknown error");
-            }
-            const cc = json?.data?.user?.contributionsCollection;
-            if (cc?.contributionCalendar) {
-              const days = [];
-              (cc.contributionCalendar.weeks || []).forEach((w) => {
-                (w.contributionDays || []).forEach((d) => {
-                  days.push({ date: d.date, count: d.contributionCount });
-                });
-              });
-              const consistency = computeStreakStats(days);
-              contributions = {
-                available: true,
-                totalContributions: cc.contributionCalendar.totalContributions ?? consistency.totalCount,
-                commitContributions: cc.totalCommitContributions ?? null,
-                issueContributions: cc.totalIssueContributions ?? null,
-                pullRequestContributions: cc.totalPullRequestContributions ?? null,
-                pullRequestReviewContributions: cc.totalPullRequestReviewContributions ?? null,
-                repositoriesContributedTo: cc.totalRepositoriesWithContributedCommits ?? null,
-                dailyActivity: days,
-                consistency,
-              };
-            }
-          } else {
-            console.warn(`GitHub GraphQL contribution request failed with status ${gqlRes.status}`);
-          }
-        } catch (err) {
-          console.warn("GitHub GraphQL contribution request error:", err?.message || "request failed");
-        }
-      }
-
       const nowIso = new Date().toISOString();
-      const result = {
+      return persistResult({
         platform: "github",
         profileUrl: user.html_url || parsed.url,
         username: user.login || parsed.username,
@@ -871,19 +1123,20 @@ async function fetchGitHubAnalytics({ profileUrl, year, refresh = false, fetchIm
         recentEvents,
         lastPublicPushAt: lastPushEvent?.createdAt || null,
         lastPublicPushIST: lastPushEvent?.createdAtIST || null,
-        contributions: contributions || {
+        contributions: {
           available: false,
           message: "Contribution activity is currently unavailable.",
         },
         note: "Stars and language distribution cover up to 100 recently updated public repositories.",
         lastFetchedAt: nowIso,
         lastFetchedIST: formatIST(nowIso),
-      };
-
-      return setCached(cacheKey, result);
+      });
     } catch {
       if (cachedEntry?.data) {
-        return { ...cachedEntry.data, stale: true, message: "GitHub request failed; showing cached data." };
+        return withRefreshMeta(
+          { ...cachedEntry.data, stale: true, message: "GitHub request failed; showing cached data." },
+          cachedEntry.timestamp
+        );
       }
       return {
         platform: "github",
@@ -910,6 +1163,7 @@ module.exports = {
   ALLOWED_PLATFORMS,
   PLATFORM_CONFIG,
   CACHE_TTL_MS,
+  GITHUB_REFRESH_COOLDOWN_MS,
   validateTechnicalProfileLink,
   validateTechnicalProfilesPayload,
   formatIST,
@@ -921,4 +1175,5 @@ module.exports = {
   fetchGitHubAnalytics,
   clearCacheForKey,
   clearCacheForYear,
+  resetGitHubRateLimit,
 };

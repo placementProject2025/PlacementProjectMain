@@ -11,6 +11,8 @@ const {
   fetchLeetCodeAnalytics,
   fetchGitHubAnalytics,
   clearCacheForKey,
+  resetGitHubRateLimit,
+  GITHUB_REFRESH_COOLDOWN_MS,
 } = require("../utils/technicalProfiles");
 const shortListRoutes = require("../routes/ShortListRoutes");
 const studentRoutes = require("../routes/studentRoute");
@@ -192,6 +194,84 @@ test("fetchGitHubAnalytics handles success, attributable events, 404, and 429 ra
     fetchImpl: async () => ({ ok: false, status: 404 }),
   });
   assert.equal(notFound.liveAnalyticsAvailable, false);
+});
+
+test("GitHub persistent cache, 30-min cooldown, dedup, and Retry-After circuit breaker work", async () => {
+  resetGitHubRateLimit();
+  clearCacheForKey("github:2027:cached-dev");
+  clearCacheForKey("github:2027:dedup-dev");
+
+  // 1. Persistent cache survives in-memory restart & enforces 30-min cooldown
+  let networkCalls = 0;
+  const mockFetch = async () => {
+    networkCalls += 1;
+    return { ok: true, status: 200, headers: new Headers(), json: async () => ({ login: "cached-dev", public_repos: 5, followers: 1, following: 1 }) };
+  };
+  const persistent = {
+    username: "cached-dev",
+    fetchedAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(), // 5 mins ago (< 30 min cooldown)
+    data: {
+      platform: "github",
+      username: "cached-dev",
+      publicRepos: 9,
+      liveAnalyticsAvailable: true,
+      contributions: { available: false },
+    },
+  };
+  const served = await fetchGitHubAnalytics({
+    profileUrl: "cached-dev",
+    year: 2027,
+    refresh: true,
+    fetchImpl: mockFetch,
+    persistentCache: persistent,
+  });
+  assert.equal(served.cached, true);
+  assert.equal(served.cooldownActive, true);
+  assert.equal(served.publicRepos, 9);
+  assert.equal(networkCalls, 0);
+  assert.ok(served.nextRefreshIST);
+  assert.equal(GITHUB_REFRESH_COOLDOWN_MS, 30 * 60 * 1000);
+
+  // 2. Simultaneous requests deduplicate into one outbound sequence
+  let dedupUserCalls = 0;
+  const slowFetch = async (url) => {
+    if (url.endsWith("/dedup-dev")) dedupUserCalls += 1;
+    await new Promise((r) => setTimeout(r, 25));
+    return { ok: true, status: 200, headers: new Headers(), json: async () => (url.includes("/repos") || url.includes("/events") ? [] : { login: "dedup-dev", public_repos: 2, followers: 0, following: 0 }) };
+  };
+  const [a, b] = await Promise.all([
+    fetchGitHubAnalytics({ profileUrl: "dedup-dev", year: 2027, fetchImpl: slowFetch }),
+    fetchGitHubAnalytics({ profileUrl: "dedup-dev", year: 2027, fetchImpl: slowFetch }),
+  ]);
+  assert.equal(dedupUserCalls, 1);
+  assert.equal(a.publicRepos, 2);
+  assert.equal(b.publicRepos, 2);
+
+  // 3. Retry-After circuit breaker stops subsequent requests
+  let afterLimitCalls = 0;
+  await fetchGitHubAnalytics({
+    profileUrl: "limited-dev",
+    year: 2027,
+    fetchImpl: async () => {
+      afterLimitCalls += 1;
+      return {
+        ok: false,
+        status: 429,
+        headers: new Headers({ "retry-after": "120" }),
+      };
+    },
+  });
+  const blocked = await fetchGitHubAnalytics({
+    profileUrl: "another-dev",
+    year: 2027,
+    fetchImpl: async () => {
+      afterLimitCalls += 1;
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  assert.equal(blocked.rateLimited, true);
+  assert.ok(afterLimitCalls <= 3); // Blocked before hitting network for another-dev
+  resetGitHubRateLimit();
 });
 
 test("Phase 4 admin & student technical profile / export routes enforce auth", async () => {

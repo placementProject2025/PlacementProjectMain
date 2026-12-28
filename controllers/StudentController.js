@@ -337,7 +337,7 @@ const getStudentTechnicalProfileAnalytics = async (req, res) => {
     const conn = await mongodbConnection(year);
     const Student = studentModel(conn);
     const student = await Student.findById(id)
-      .select("studentRegisterNumber studentGraduationYear technicalProfiles")
+      .select("studentRegisterNumber studentGraduationYear technicalProfiles githubAnalyticsCache")
       .lean();
     if (!student) return res.status(404).json({ error: "Student not found" });
 
@@ -354,6 +354,12 @@ const getStudentTechnicalProfileAnalytics = async (req, res) => {
             profileUrl,
             year: student.studentGraduationYear || Number(year),
             refresh,
+            persistentCache: student.githubAnalyticsCache || null,
+            onCacheSave: async (snapshot) => {
+              await Student.findByIdAndUpdate(id, {
+                $set: { githubAnalyticsCache: snapshot },
+              });
+            },
           });
 
     return res.status(200).json(result);
@@ -371,7 +377,7 @@ const getTechnicalProfilesOverview = async (req, res) => {
     const conn = await mongodbConnection(year);
     const Student = studentModel(conn);
     const students = await Student.find({})
-      .select("studentRegisterNumber studentName studentGraduationYear technicalProfiles")
+      .select("studentRegisterNumber studentName studentGraduationYear technicalProfiles githubAnalyticsCache")
       .sort({ studentRegisterNumber: 1 })
       .lean();
 
@@ -408,7 +414,8 @@ const getTechnicalProfilesOverview = async (req, res) => {
           })
         : null;
       const ghCached = hasGh
-        ? getCachedAnalyticsSnapshot({
+        ? stu.githubAnalyticsCache?.data ||
+          getCachedAnalyticsSnapshot({
             platform: "github",
             profileUrl: ghUrl,
             year: gradYear,
