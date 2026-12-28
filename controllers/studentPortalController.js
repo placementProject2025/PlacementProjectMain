@@ -4,6 +4,7 @@ const getStudentModel = require("../models/Student");
 const shortListModel = require("../models/ShortList");
 const companyModel = require("../models/Company");
 const finalSelectedModel = require("../models/FinalSelected");
+const { deriveOffersFromShortlists, makeOfferKey } = require("./shortListController");
 
 // GET /api/student-portal/profile
 exports.getProfile = async (req, res) => {
@@ -63,22 +64,27 @@ exports.getProgress = async (req, res) => {
         const ShortList = conn.models.shortList || conn.model("shortList", shortListModel.schema);
         const Company = conn.models.Company || conn.model("Company", companyModel.schema);
         const FinalSelected = conn.models.FinalSelected || conn.model("FinalSelected", finalSelectedModel.schema);
-        const Student = getStudentModel(conn);
+        getStudentModel(conn);
 
-        // Get all shortlisted companies with rounds
-        const shortlisted = await ShortList.find({ studentId })
-            .populate({ path: "companyId", model: Company })
-            .lean();
+        const [shortlisted, finalSelection] = await Promise.all([
+            ShortList.find({ studentId })
+                .populate({ path: "companyId", model: Company })
+                .sort({ updatedAt: -1 })
+                .lean(),
+            FinalSelected.findOne({ studentId })
+                .populate({ path: "companyId", model: Company })
+                .lean(),
+        ]);
 
-        // Get the final selected company (if any)
-        const finalSelection = await FinalSelected.findOne({ studentId })
-            .populate({ path: "companyId", model: Company })
-            .lean();
+        const derivedOffers = deriveOffersFromShortlists(shortlisted, finalSelection);
+        const offerMap = new Map();
+        derivedOffers.forEach((o) => {
+            offerMap.set(makeOfferKey(o.companyId, o.roleId), o);
+        });
 
         const progress = shortlisted
             .filter((entry) => entry.companyId)
             .map((entry) => {
-                // Convert Map to plain object if needed
                 let rounds = {};
                 if (entry.rounds) {
                     if (entry.rounds instanceof Map) {
@@ -88,37 +94,49 @@ exports.getProgress = async (req, res) => {
                     }
                 }
 
-                // Check if THIS company is the final selected one
+                const cId = String(entry.companyId._id);
+                const rId = entry.roleId ? String(entry.roleId) : null;
+                const matchedRole =
+                    rId && Array.isArray(entry.companyId.roles)
+                        ? entry.companyId.roles.find((r) => String(r._id) === rId)
+                        : null;
+                const matchedOffer = offerMap.get(makeOfferKey(cId, rId)) || null;
+
                 const isFinalSelected =
                     finalSelection &&
                     finalSelection.companyId &&
-                    finalSelection.companyId._id.toString() === entry.companyId._id.toString();
+                    finalSelection.companyId._id.toString() === cId;
 
                 return {
+                    recordId: String(entry._id),
+                    companyId: cId,
                     companyName: entry.companyId.name,
-                    position: entry.companyId.position,
+                    position: entry.roleTitle || matchedRole?.title || entry.companyId.position,
+                    roleId: rId,
+                    roleTitle: entry.roleTitle || matchedRole?.title || entry.companyId.position || null,
+                    ctc: entry.ctc || matchedRole?.ctc || entry.companyId.ctc || null,
                     interviewDate: entry.companyId.interviewDate,
-                    totalRounds: entry.companyId.rounds,
+                    totalRounds: matchedRole?.rounds ?? entry.companyId.rounds,
                     rounds,
                     finalResult: entry.finalResult,
                     role: entry.studentRole,
-                    // Final placement status
                     isFinalSelected: !!isFinalSelected,
                     finalStatus: isFinalSelected
                         ? "Selected"
                         : entry.finalResult
                             ? "Cleared All Rounds"
                             : "In Progress",
+                    offer: matchedOffer,
+                    updatedAt: entry.updatedAt || null,
                 };
             });
 
         // Summary stats
-        const totalCompanies = progress.length;
+        const totalCompanies = new Set(progress.map((p) => p.companyId)).size;
         const selectedCount = progress.filter((p) => p.isFinalSelected).length;
         const clearedCount = progress.filter((p) => p.finalResult && !p.isFinalSelected).length;
         const pendingCount = progress.filter((p) => !p.finalResult).length;
 
-        // Final selected company details
         const finalSelectedCompany = finalSelection && finalSelection.companyId
             ? {
                 companyName: finalSelection.companyId.name,
@@ -130,11 +148,14 @@ exports.getProgress = async (req, res) => {
         res.status(200).json({
             summary: {
                 totalCompanies,
+                totalApplications: progress.length,
+                totalOffers: derivedOffers.length,
                 selectedCount,
                 clearedCount,
                 pendingCount,
             },
             finalSelectedCompany,
+            offers: derivedOffers,
             progress,
         });
     } catch (err) {

@@ -7,10 +7,11 @@ const shortListModel = require("../models/ShortList");
 
 const setCompanyAsFinal = async (req, res) => {
   try {
-    const { studentId, companyId} = req.body;
-    const conn = await mongodbConnection(req.query.year || req.app.locals.dbYear || req.body.year);
-    const FinalSelected = conn.model("FinalSelected", finalSelectedSchema.schema);
-    const Shortlist = conn.model("shortList", shortListModel.schema); 
+    const { studentId, companyId } = req.body;
+    const year = req.query.year || req.app.locals.dbYear || req.body.year;
+    const conn = await mongodbConnection(year);
+    const FinalSelected = conn.models.FinalSelected || conn.model("FinalSelected", finalSelectedSchema.schema);
+    const Shortlist = conn.models.shortList || conn.model("shortList", shortListModel.schema);
 
     if (!studentId || !companyId) {
       return res.status(400).json({
@@ -21,12 +22,9 @@ const setCompanyAsFinal = async (req, res) => {
     const shortlist = await Shortlist.findOne({ studentId, companyId });
 
     let studentRole = "Selected";
-
     if (shortlist && shortlist.studentRole) {
       studentRole = shortlist.studentRole;
     }
-
-    console.log("🎯 ROLE FETCHED FROM SHORTLIST:", studentRole);
 
     const existing = await FinalSelected.findOne({ studentId });
 
@@ -41,26 +39,25 @@ const setCompanyAsFinal = async (req, res) => {
       });
     }
 
-    const final = await FinalSelected.create({ studentId, companyId , studentRole});
+    const final = await FinalSelected.create({ studentId, companyId, studentRole });
+
     res.status(201).json({
       message: "Final selection created successfully.",
       created: final,
     });
-
   } catch (error) {
     console.error("Error creating/updating final selection:", error);
     res.status(500).json({ error: "Failed to set final selection" });
   }
 };
 
-
 const getFinalSelectedStudents = async (req, res) => {
   try {
     const conn = await mongodbConnection(req.query.year || req.app.locals.dbYear);
 
-    const FinalSelected = conn.model("FinalSelected", finalSelectedSchema.schema);
+    const FinalSelected = conn.models.FinalSelected || conn.model("FinalSelected", finalSelectedSchema.schema);
     const Student = studentModel(conn);
-    const Company = conn.model("Company", companyModel.schema);
+    const Company = conn.models.Company || conn.model("Company", companyModel.schema);
     const finalSelectedStudents = await FinalSelected.find()
       .populate({ path: "studentId", model: Student })
       .populate({ path: "companyId", model: Company });
@@ -72,14 +69,13 @@ const getFinalSelectedStudents = async (req, res) => {
   }
 };
 
-
 const getIndividualFinalSelection = async (req, res) => {
   try {
-    const { studentId } = req.params; // studentId passed in the URL
+    const { studentId } = req.params;
     const conn = await mongodbConnection(req.query.year || req.app.locals.dbYear);
-    const FinalSelected = conn.model("FinalSelected", finalSelectedSchema.schema);
+    const FinalSelected = conn.models.FinalSelected || conn.model("FinalSelected", finalSelectedSchema.schema);
     const Student = studentModel(conn);
-    const Company = conn.model("Company", companyModel.schema);
+    const Company = conn.models.Company || conn.model("Company", companyModel.schema);
 
     const finalSelection = await FinalSelected.findOne({ studentId })
       .populate({ path: "studentId", model: Student })
@@ -95,7 +91,6 @@ const getIndividualFinalSelection = async (req, res) => {
     res.status(500).json({ error: "Failed to fetch final selection" });
   }
 };
-
 
 module.exports = {
   setCompanyAsFinal,
