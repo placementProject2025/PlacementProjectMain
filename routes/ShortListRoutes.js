@@ -15,6 +15,7 @@ const {
   previewShortlistImport,
   previewRoundResultImport,
   bulkUpdateRoundResults,
+  getAnalyticsSummary,
 } = require("../controllers/shortListController");
 
 router.post("/addshortlist", requireAdmin, addShortlist);
@@ -29,5 +30,6 @@ router.get("/student-history/:studentId", requireAdmin, getStudentPlacementHisto
 router.delete("/deleteshortlist/:year/:companyId", requireAdmin, deleteShortlistStudent);
 router.get("/final-selected-students/:year", getFinalSelectedCompaniesForStudentByYear);
 router.get("/placed-students", getPlacedStudentsReport);
+router.get("/analytics-summary", requireAdmin, getAnalyticsSummary);
 
 module.exports = router;

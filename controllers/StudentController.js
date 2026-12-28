@@ -1,6 +1,11 @@
 const XLSX = require("xlsx");
 const mongoose = require("mongoose");
 const mongodbConnection = require("../config/db");
+const {
+  validateStudentFieldValue,
+  buildBulkStudentUpdatePreview,
+  BULK_FIELD_SPECS,
+} = require("../utils/analyticsAndStudentHelpers");
 const studentModel = require("../models/Student");
 
 const uploadExcel = async (req, res) => {
@@ -139,28 +144,24 @@ const updateStudent = async (req, res) => {
     const existing = await Student.findById(id);
     if (!existing) return res.status(404).json({ error: "Student not found" });
 
-    const allowedFields = [
-      "studentName",
-      "studentDegree",
-      "studentBranch",
-      "studentGender",
-      "studentTenthPercentage",
-      "studentTwelthPercentage",
-      "studentDiploma",
-      "studentUGCGPA",
-      "studentMobileNumber",
-      "studentEmailID",
-      "studentCollegeName",
-      "studentGraduationYear",
-      "studentCurrentArrears",
-      "studentHistoryOfArrears",
-      "studentPlacementInterest",
-    ];
+    const allowedFields = Object.keys(BULK_FIELD_SPECS);
+    const updates = {};
 
     for (const field of allowedFields) {
-      if (req.body[field] !== undefined) {
-        existing[field] = req.body[field];
+      if (req.body[field] === undefined) continue;
+      const check = validateStudentFieldValue(field, req.body[field]);
+      if (check.error) {
+        return res.status(400).json({ error: check.error });
       }
+      if (!check.skip) {
+        updates[field] = check.value;
+      } else if (field === "studentTwelthPercentage" || field === "studentDiploma") {
+        updates[field] = "";
+      }
+    }
+
+    for (const [field, value] of Object.entries(updates)) {
+      existing[field] = value;
     }
 
     await existing.save();
@@ -172,9 +173,82 @@ const updateStudent = async (req, res) => {
   }
 };
 
+const previewBulkStudentUpdate = async (req, res) => {
+  try {
+    const year = req.body?.year || req.query.year || req.app?.locals?.dbYear || req.headers["x-db-year"];
+    const { rows } = req.body || {};
+    if (!year) return res.status(400).json({ error: "Year is required" });
+    if (!Array.isArray(rows)) return res.status(400).json({ error: "rows array is required" });
+
+    const conn = await mongodbConnection(year);
+    const Student = studentModel(conn);
+    const students = await Student.find({}).select("-__v").lean();
+
+    const preview = buildBulkStudentUpdatePreview({ rows, students });
+    return res.status(200).json(preview);
+  } catch (err) {
+    console.error("❌ Bulk student preview error:", err.message);
+    return res.status(500).json({ error: "Failed to preview student updates" });
+  }
+};
+
+const applyBulkStudentUpdate = async (req, res) => {
+  try {
+    const year = req.body?.year || req.query.year || req.app?.locals?.dbYear || req.headers["x-db-year"];
+    const { rows } = req.body || {};
+    if (!year) return res.status(400).json({ error: "Year is required" });
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return res.status(400).json({ error: "rows array is required" });
+    }
+
+    const conn = await mongodbConnection(year);
+    const Student = studentModel(conn);
+    const students = await Student.find({}).select("-__v").lean();
+
+    const preview = buildBulkStudentUpdatePreview({ rows, students });
+    if (preview.invalidEntries.length > 0 || preview.conflicts.length > 0) {
+      return res.status(400).json({
+        error: "Import contains invalid or conflicting entries. Fix them before applying.",
+        invalidEntries: preview.invalidEntries,
+        conflicts: preview.conflicts,
+      });
+    }
+
+    if (preview.changes.length === 0) {
+      return res.status(200).json({
+        message: "No changes to apply",
+        updatedCount: 0,
+        unchangedCount: preview.unchangedCount,
+      });
+    }
+
+    const bulkOps = preview.changes.map((item) => ({
+      updateOne: {
+        filter: { _id: new mongoose.Types.ObjectId(item.studentId) },
+        update: { $set: item.updates },
+      },
+    }));
+
+    const writeResult = await Student.bulkWrite(bulkOps, { ordered: false });
+
+    return res.status(200).json({
+      message: "Student records updated successfully",
+      updatedCount: writeResult.modifiedCount || 0,
+      matchedCount: writeResult.matchedCount || 0,
+      unchangedCount: preview.unchangedCount,
+      unmatchedCount: preview.unmatched.length,
+    });
+  } catch (err) {
+    console.error("❌ Bulk student update error:", err.message);
+    return res.status(500).json({ error: "Failed to apply bulk student updates" });
+  }
+};
+
 module.exports = {
   uploadExcel,
   getStudentInformation,
   getStudentById,
   updateStudent,
+  previewBulkStudentUpdate,
+  applyBulkStudentUpdate,
 };

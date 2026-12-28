@@ -8,6 +8,7 @@ const {
   buildShortlistPreview,
   buildRoundResultPreview,
 } = require("../utils/excelMatching");
+const { computeAnalyticsSummary } = require("../utils/analyticsAndStudentHelpers");
 const { Types } = require("mongoose");
 
 const makeOfferKey = (companyId, roleId) => `${companyId || ""}::${roleId || "legacy"}`;
@@ -852,6 +853,40 @@ const bulkUpdateRoundResults = async (req, res) => {
   }
 };
 
+const getAnalyticsSummary = async (req, res) => {
+  try {
+    const year = req.query.year || req.app?.locals?.dbYear || req.headers["x-db-year"];
+    if (!year) return res.status(400).json({ error: "Year is required" });
+
+    const conn = await mongodbConnection(year);
+    const Student = studentModel(conn);
+    const Company = conn.models.Company || conn.model("Company", companyModel.schema);
+    const ShortList = conn.models.shortList || conn.model("shortList", shortListModel.schema);
+    const FinalSelected = conn.models.FinalSelected || conn.model("FinalSelected", finalSelectedModel.schema);
+
+    const [students, companies, shortlists, finalSelections] = await Promise.all([
+      Student.find({}).select("studentPlacementInterest").lean(),
+      Company.find({}).select("name position ctc recruitmentType").lean(),
+      ShortList.find({ finalResult: true })
+        .select("studentId companyId roleId studentRole finalResult")
+        .lean(),
+      FinalSelected.find({}).select("studentId companyId").lean(),
+    ]);
+
+    const summary = computeAnalyticsSummary({
+      students,
+      companies,
+      shortlists,
+      finalSelections,
+    });
+
+    return res.status(200).json(summary);
+  } catch (err) {
+    console.error("Error in getAnalyticsSummary:", err);
+    return res.status(500).json({ error: "Failed to compute analytics summary" });
+  }
+};
+
 module.exports = {
   updateRounds,
   getShortlisted,
@@ -865,6 +900,7 @@ module.exports = {
   previewShortlistImport,
   previewRoundResultImport,
   bulkUpdateRoundResults,
+  getAnalyticsSummary,
   isEligibleOffer,
   makeOfferKey,
   deriveOffersFromShortlists,
