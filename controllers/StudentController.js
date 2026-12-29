@@ -337,7 +337,7 @@ const getStudentTechnicalProfileAnalytics = async (req, res) => {
     const conn = await mongodbConnection(year);
     const Student = studentModel(conn);
     const student = await Student.findById(id)
-      .select("studentRegisterNumber studentGraduationYear technicalProfiles githubAnalyticsCache")
+      .select("studentRegisterNumber studentGraduationYear technicalProfiles leetcodeAnalyticsCache githubAnalyticsCache")
       .lean();
     if (!student) return res.status(404).json({ error: "Student not found" });
 
@@ -349,6 +349,12 @@ const getStudentTechnicalProfileAnalytics = async (req, res) => {
             registerNumber: student.studentRegisterNumber,
             graduationYear: student.studentGraduationYear || Number(year),
             refresh,
+            persistentCache: student.leetcodeAnalyticsCache || null,
+            onCacheSave: async (snapshot) => {
+              await Student.findByIdAndUpdate(id, {
+                $set: { leetcodeAnalyticsCache: snapshot },
+              });
+            },
           })
         : await fetchGitHubAnalytics({
             profileUrl,
@@ -377,7 +383,7 @@ const getTechnicalProfilesOverview = async (req, res) => {
     const conn = await mongodbConnection(year);
     const Student = studentModel(conn);
     const students = await Student.find({})
-      .select("studentRegisterNumber studentName studentGraduationYear technicalProfiles githubAnalyticsCache")
+      .select("studentRegisterNumber studentName studentGraduationYear technicalProfiles leetcodeAnalyticsCache githubAnalyticsCache")
       .sort({ studentRegisterNumber: 1 })
       .lean();
 
@@ -406,7 +412,8 @@ const getTechnicalProfilesOverview = async (req, res) => {
 
       const gradYear = stu.studentGraduationYear || Number(year);
       const lcCached = hasLc
-        ? getCachedAnalyticsSnapshot({
+        ? stu.leetcodeAnalyticsCache?.data ||
+          getCachedAnalyticsSnapshot({
             platform: "leetcode",
             profileUrl: lcUrl,
             registerNumber: stu.studentRegisterNumber,
@@ -492,6 +499,86 @@ const getTechnicalProfilesOverview = async (req, res) => {
   }
 };
 
+const refreshTechnicalProfilesOverview = async (req, res) => {
+  try {
+    const year = req.query.year || req.body?.year || req.app?.locals?.dbYear || req.headers["x-db-year"];
+    if (!year) return res.status(400).json({ error: "Year is required" });
+
+    const conn = await mongodbConnection(year);
+    const Student = studentModel(conn);
+    const students = await Student.find({})
+      .select("studentRegisterNumber studentName studentGraduationYear technicalProfiles leetcodeAnalyticsCache githubAnalyticsCache")
+      .sort({ studentRegisterNumber: 1 })
+      .lean();
+
+    let refreshedCount = 0;
+    let cachedCount = 0;
+    let failedCount = 0;
+
+    for (const stu of students) {
+      const gradYear = stu.studentGraduationYear || Number(year);
+      const lcUrl = stu.technicalProfiles?.leetcode || "";
+      const ghUrl = stu.technicalProfiles?.github || "";
+
+      if (lcUrl) {
+        try {
+          const result = await fetchLeetCodeAnalytics({
+            profileUrl: lcUrl,
+            registerNumber: stu.studentRegisterNumber,
+            graduationYear: gradYear,
+            refresh: true,
+            persistentCache: stu.leetcodeAnalyticsCache || null,
+            onCacheSave: async (snapshot) => {
+              await Student.findByIdAndUpdate(stu._id, {
+                $set: { leetcodeAnalyticsCache: snapshot },
+              });
+            },
+          });
+          if (result?.cached) cachedCount += 1;
+          else if (result?.liveAnalyticsAvailable) refreshedCount += 1;
+          else failedCount += 1;
+        } catch {
+          failedCount += 1;
+        }
+      }
+
+      if (ghUrl) {
+        try {
+          const result = await fetchGitHubAnalytics({
+            profileUrl: ghUrl,
+            year: gradYear,
+            refresh: true,
+            persistentCache: stu.githubAnalyticsCache || null,
+            onCacheSave: async (snapshot) => {
+              await Student.findByIdAndUpdate(stu._id, {
+                $set: { githubAnalyticsCache: snapshot },
+              });
+            },
+          });
+          if (result?.cached) cachedCount += 1;
+          else if (result?.liveAnalyticsAvailable) refreshedCount += 1;
+          else failedCount += 1;
+        } catch {
+          failedCount += 1;
+        }
+      }
+    }
+
+    // Re-read fresh overview snapshot from MongoDB/cache
+    req.query.year = String(year);
+    const originalJson = res.json.bind(res);
+    res.json = (payload) =>
+      originalJson({
+        ...payload,
+        refreshStats: { refreshedCount, cachedCount, failedCount },
+      });
+    return getTechnicalProfilesOverview(req, res);
+  } catch (err) {
+    console.error("❌ Refresh technical profiles overview error:", err.message);
+    return res.status(500).json({ error: "Failed to refresh technical profiles" });
+  }
+};
+
 module.exports = {
   uploadExcel,
   getStudentInformation,
@@ -502,4 +589,5 @@ module.exports = {
   updateStudentTechnicalProfiles,
   getStudentTechnicalProfileAnalytics,
   getTechnicalProfilesOverview,
+  refreshTechnicalProfilesOverview,
 };

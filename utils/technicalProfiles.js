@@ -361,6 +361,8 @@ async function fetchLeetCodeAnalytics({
   registerNumber,
   graduationYear,
   refresh = false,
+  persistentCache = null,
+  onCacheSave = null,
   fetchImpl = fetch,
 } = {}) {
   const parsed = validateTechnicalProfileLink("leetcode", profileUrl);
@@ -376,7 +378,24 @@ async function fetchLeetCodeAnalytics({
   }
 
   const cacheKey = `leetcode:${graduationYear || ""}:${registerNumber || ""}:${parsed.username.toLowerCase()}`;
-  const cachedEntry = getCachedEntry(cacheKey);
+  let cachedEntry = getCachedEntry(cacheKey);
+  if (
+    !cachedEntry &&
+    persistentCache?.data &&
+    persistentCache?.username?.toLowerCase() === parsed.username.toLowerCase() &&
+    persistentCache?.fetchedAt
+  ) {
+    const pTs = new Date(persistentCache.fetchedAt).getTime();
+    if (Number.isFinite(pTs) && pTs > 0) {
+      cachedEntry = {
+        timestamp: pTs,
+        data: persistentCache.data,
+        expired: Date.now() - pTs > CACHE_TTL_MS,
+      };
+      // Warm in-memory cache from persistent DB cache after server restart
+      analyticsCache.set(cacheKey, { timestamp: pTs, data: persistentCache.data });
+    }
+  }
   if (cachedEntry) {
     const withinCooldown = Date.now() - cachedEntry.timestamp < REFRESH_COOLDOWN_MS;
     if (!cachedEntry.expired && (!refresh || withinCooldown)) {
@@ -645,7 +664,19 @@ async function fetchLeetCodeAnalytics({
       lastFetchedIST: formatIST(nowIso),
     };
 
-    return setCached(cacheKey, result);
+    const cachedResult = setCached(cacheKey, result);
+    if (typeof onCacheSave === "function") {
+      try {
+        await onCacheSave({
+          username: parsed.username.toLowerCase(),
+          fetchedAt: new Date(nowIso),
+          data: result,
+        });
+      } catch (saveErr) {
+        console.warn("Failed to persist LeetCode cache:", saveErr.message);
+      }
+    }
+    return cachedResult;
   })();
 
   inFlightRequests.set(cacheKey, task);

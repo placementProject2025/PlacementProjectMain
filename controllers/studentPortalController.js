@@ -307,7 +307,7 @@ exports.getTechnicalProfileAnalytics = async (req, res) => {
         const conn = await mongodbConnection(year);
         const Student = getStudentModel(conn);
         const student = await Student.findById(studentId)
-            .select("studentRegisterNumber studentGraduationYear technicalProfiles githubAnalyticsCache")
+            .select("studentRegisterNumber studentGraduationYear technicalProfiles leetcodeAnalyticsCache githubAnalyticsCache")
             .lean();
         if (!student) return res.status(404).json({ message: "Student not found" });
 
@@ -319,6 +319,12 @@ exports.getTechnicalProfileAnalytics = async (req, res) => {
                       registerNumber: student.studentRegisterNumber,
                       graduationYear: student.studentGraduationYear || Number(year),
                       refresh,
+                      persistentCache: student.leetcodeAnalyticsCache || null,
+                      onCacheSave: async (snapshot) => {
+                          await Student.findByIdAndUpdate(studentId, {
+                              $set: { leetcodeAnalyticsCache: snapshot },
+                          });
+                      },
                   })
                 : await fetchGitHubAnalytics({
                       profileUrl,

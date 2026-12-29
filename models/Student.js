@@ -23,6 +23,11 @@ const studentSchema = new mongoose.Schema({
     github: { type: String, default: "" },
     hackerrank: { type: String, default: "" },
   },
+  leetcodeAnalyticsCache: {
+    username: { type: String, default: "" },
+    fetchedAt: { type: Date, default: null },
+    data: { type: mongoose.Schema.Types.Mixed, default: null },
+  },
   githubAnalyticsCache: {
     username: { type: String, default: "" },
     fetchedAt: { type: Date, default: null },

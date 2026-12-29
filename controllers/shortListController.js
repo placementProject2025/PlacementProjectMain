@@ -827,17 +827,26 @@ const bulkUpdateRoundResults = async (req, res) => {
     }
 
     const ShortList = conn.models.shortList || conn.model("shortList", shortListModel.schema);
-    const bulkOps = normalizedUpdates.map(({ studentId, result: roundBool }) => ({
-      updateMany: {
-        filter: {
-          companyId: new Types.ObjectId(companyId),
-          studentId,
+    const bulkOps = normalizedUpdates.map(({ studentId, result: roundBool }) => {
+      const setFields = { [`rounds.${roundKey}`]: roundBool };
+      // Clearing Round N implies clearing all preceding rounds (Round 1 .. Round N-1)
+      if (roundBool === true && roundNum > 1) {
+        for (let r = 1; r < roundNum; r += 1) {
+          setFields[`rounds.round${r}`] = true;
+        }
+      }
+      return {
+        updateMany: {
+          filter: {
+            companyId: new Types.ObjectId(companyId),
+            studentId,
+          },
+          update: {
+            $set: setFields,
+          },
         },
-        update: {
-          $set: { [`rounds.${roundKey}`]: roundBool },
-        },
-      },
-    }));
+      };
+    });
 
     const writeResult = await ShortList.bulkWrite(bulkOps, { ordered: false });
 
