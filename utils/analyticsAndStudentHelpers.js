@@ -1,4 +1,5 @@
 const { normalizeRegisterNumber } = require("./excelMatching");
+const { validateTechnicalProfileLink } = require("./technicalProfiles");
 
 /**
  * Parses a CTC value into a valid non-negative finite number (LPA),
@@ -198,7 +199,14 @@ const BULK_FIELD_SPECS = {
   studentCurrentArrears: { label: "Current Arrears", type: "nonNegInt" },
   studentHistoryOfArrears: { label: "History of Arrears", type: "nonNegInt" },
   studentPlacementInterest: { label: "Placement Interest", type: "interest" },
+  "technicalProfiles.leetcode": { label: "LeetCode Profile", type: "leetcodeUrl" },
+  "technicalProfiles.github": { label: "GitHub Profile", type: "githubUrl" },
 };
+
+const getNestedValue = (obj, path) =>
+  String(path)
+    .split(".")
+    .reduce((acc, key) => (acc == null ? undefined : acc[key]), obj);
 
 function validateStudentFieldValue(field, rawValue) {
   const spec = BULK_FIELD_SPECS[field];
@@ -271,6 +279,19 @@ function validateStudentFieldValue(field, rawValue) {
     return { error: `Placement Interest must be "Yes" or "No"` };
   }
 
+  if (spec.type === "leetcodeUrl" || spec.type === "githubUrl") {
+    const trimmed = String(rawValue).trim();
+    if (/^(-|—|–|na|n\/a|nil|none|null|not\s*available|not\s*linked)$/i.test(trimmed)) {
+      return { skip: true };
+    }
+    const platform = spec.type === "leetcodeUrl" ? "leetcode" : "github";
+    const parsed = validateTechnicalProfileLink(platform, trimmed);
+    if (!parsed.valid) {
+      return { warning: parsed.error || `Invalid ${spec.label}` };
+    }
+    return { value: parsed.url };
+  }
+
   return { error: `Unsupported field type for ${field}` };
 }
 
@@ -286,6 +307,7 @@ function buildBulkStudentUpdatePreview({ rows = [], students = [] }) {
   const conflicts = [];
   const unmatched = [];
   const invalidEntries = [];
+  const warnings = [];
   const studentChanges = [];
   const unchanged = [];
 
@@ -305,6 +327,18 @@ function buildBulkStudentUpdatePreview({ rows = [], students = [] }) {
       if (!BULK_FIELD_SPECS[field]) continue;
       const check = validateStudentFieldValue(field, rawVal);
       if (check.skip) continue;
+      if (check.warning) {
+        const matchedStudent = studentByReg.get(reg);
+        warnings.push({
+          registerNumber: reg,
+          studentName: matchedStudent?.studentName || "",
+          field,
+          label: BULK_FIELD_SPECS[field].label,
+          rawValue: String(rawVal ?? "").trim(),
+          warning: check.warning,
+        });
+        continue;
+      }
       if (check.error) {
         invalidEntries.push({ registerNumber: reg, field, label: BULK_FIELD_SPECS[field].label, error: check.error });
         rowHasInvalid = true;
@@ -335,7 +369,7 @@ function buildBulkStudentUpdatePreview({ rows = [], students = [] }) {
 
     const fieldChanges = [];
     for (const [field, nextVal] of Object.entries(validatedUpdates)) {
-      const prevVal = student[field];
+      const prevVal = getNestedValue(student, field);
       const prevNorm = prevVal === undefined || prevVal === null ? "" : String(prevVal);
       const nextNorm = nextVal === undefined || nextVal === null ? "" : String(nextVal);
       if (prevNorm !== nextNorm) {
@@ -374,6 +408,7 @@ function buildBulkStudentUpdatePreview({ rows = [], students = [] }) {
     conflicts,
     unmatched,
     invalidEntries,
+    warnings,
     changes: studentChanges,
   };
 }

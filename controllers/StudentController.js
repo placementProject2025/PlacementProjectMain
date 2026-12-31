@@ -504,6 +504,10 @@ const refreshTechnicalProfilesOverview = async (req, res) => {
     const year = req.query.year || req.body?.year || req.app?.locals?.dbYear || req.headers["x-db-year"];
     if (!year) return res.status(400).json({ error: "Year is required" });
 
+    // Only force re-fetch of fresh (<6h) cached profiles when explicitly requested
+    const force = req.query.force === "true" || req.body?.force === true;
+    const CONCURRENCY = 6;
+
     const conn = await mongodbConnection(year);
     const Student = studentModel(conn);
     const students = await Student.find({})
@@ -515,54 +519,77 @@ const refreshTechnicalProfilesOverview = async (req, res) => {
     let cachedCount = 0;
     let failedCount = 0;
 
-    for (const stu of students) {
+    const processStudent = async (stu) => {
       const gradYear = stu.studentGraduationYear || Number(year);
       const lcUrl = stu.technicalProfiles?.leetcode || "";
       const ghUrl = stu.technicalProfiles?.github || "";
 
+      const tasks = [];
+
       if (lcUrl) {
-        try {
-          const result = await fetchLeetCodeAnalytics({
+        tasks.push(
+          fetchLeetCodeAnalytics({
             profileUrl: lcUrl,
             registerNumber: stu.studentRegisterNumber,
             graduationYear: gradYear,
-            refresh: true,
+            refresh: force,
             persistentCache: stu.leetcodeAnalyticsCache || null,
             onCacheSave: async (snapshot) => {
               await Student.findByIdAndUpdate(stu._id, {
                 $set: { leetcodeAnalyticsCache: snapshot },
               });
             },
-          });
-          if (result?.cached) cachedCount += 1;
-          else if (result?.liveAnalyticsAvailable) refreshedCount += 1;
-          else failedCount += 1;
-        } catch {
-          failedCount += 1;
-        }
+          })
+            .then((result) => {
+              if (result?.cached) cachedCount += 1;
+              else if (result?.liveAnalyticsAvailable) refreshedCount += 1;
+              else failedCount += 1;
+            })
+            .catch(() => {
+              failedCount += 1;
+            })
+        );
       }
 
       if (ghUrl) {
-        try {
-          const result = await fetchGitHubAnalytics({
+        tasks.push(
+          fetchGitHubAnalytics({
             profileUrl: ghUrl,
             year: gradYear,
-            refresh: true,
+            refresh: force,
             persistentCache: stu.githubAnalyticsCache || null,
             onCacheSave: async (snapshot) => {
               await Student.findByIdAndUpdate(stu._id, {
                 $set: { githubAnalyticsCache: snapshot },
               });
             },
-          });
-          if (result?.cached) cachedCount += 1;
-          else if (result?.liveAnalyticsAvailable) refreshedCount += 1;
-          else failedCount += 1;
-        } catch {
-          failedCount += 1;
-        }
+          })
+            .then((result) => {
+              if (result?.cached) cachedCount += 1;
+              else if (result?.liveAnalyticsAvailable) refreshedCount += 1;
+              else failedCount += 1;
+            })
+            .catch(() => {
+              failedCount += 1;
+            })
+        );
       }
-    }
+
+      if (tasks.length > 0) {
+        await Promise.allSettled(tasks);
+      }
+    };
+
+    // Bounded worker pool: up to CONCURRENCY students in parallel
+    let nextIndex = 0;
+    const workers = Array.from({ length: Math.min(CONCURRENCY, students.length) }, async () => {
+      while (nextIndex < students.length) {
+        const current = students[nextIndex];
+        nextIndex += 1;
+        await processStudent(current);
+      }
+    });
+    await Promise.all(workers);
 
     // Re-read fresh overview snapshot from MongoDB/cache
     req.query.year = String(year);
