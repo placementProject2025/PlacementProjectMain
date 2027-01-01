@@ -167,11 +167,6 @@ const updatecompany = async (req, res) => {
     existing.position = nextPosition;
     existing.interviewDate = nextInterviewDate;
 
-    if (body.description !== undefined) {
-      const desc = String(body.description).trim();
-      if (!desc) return res.status(400).json({ error: "Description is required" });
-      existing.description = desc;
-    }
     if (body.historyofArrears !== undefined) {
       existing.historyofArrears = String(body.historyofArrears);
     }

@@ -14,7 +14,6 @@ const roleSchema = new mongoose.Schema(
 const companySchema = new mongoose.Schema(
   {
     name: { type: String, required: true },
-    description: { type: String, required: true },
     position: { type: String, required: true },
     recruitmentType: {
       type: String,
